@@ -1,0 +1,9 @@
+*
+!Dockerfile
+!src
+!src/**
+!public
+!public/**
+!package*.json
+!operator
+!operator/wire.mjs

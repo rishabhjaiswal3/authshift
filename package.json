@@ -1,0 +1,13 @@
+{
+  "name": "authshift",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {"node": ">=24.8"},
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "demo": "node src/cli.mjs demo",
+    "check": "node --check public/app.js && node --check operator/run.mjs && npm test"
+  }
+}

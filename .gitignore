@@ -1,0 +1,10 @@
+node_modules/
+target/
+**/target/
+*.private.json
+*-keypair.json
+*.pem
+.env*
+runs/
+.venv/
+__pycache__/

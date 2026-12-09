@@ -1,0 +1,92 @@
+name: AUTHSHIFT Devnet
+on: workflow_dispatch
+permissions:
+  actions: write
+  contents: read
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      SOLANA_RPC: https://api.devnet.solana.com
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: '24.22.3'}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - name: Install Rust
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          cargo --version
+          rustc --version
+      - name: Install Falcon signer dependency
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install cryptography==50.0.0 -r operator/requirements.txt
+          echo "PYTHON=$RUNNER_TEMP/venv/bin/python" >> "$GITHUB_ENV"
+      - name: Install Agave CLI
+        run: |
+          curl -fsSL https://release.anza.xyz/v4.0.0/install -o /tmp/agave-install
+          sh /tmp/agave-install
+          echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+      - name: Install cargo-build-sbf
+        run: command -v cargo-build-sbf || cargo install --locked --version 4.1.0 cargo-build-sbf
+      - name: Load disposable Devnet payer
+        env:
+          DEVNET_PAYER_JSON: ${{ secrets.DEVNET_PAYER_JSON }}
+        run: |
+          if [ -z "$DEVNET_PAYER_JSON" ]; then
+            echo "GitHub Actions secret DEVNET_PAYER_JSON is missing"
+            exit 1
+          fi
+          umask 077
+          printf '%s' "$DEVNET_PAYER_JSON" > "$RUNNER_TEMP/devnet-payer.json"
+          echo "TEST_PAYER=$RUNNER_TEMP/devnet-payer.json" >> "$GITHUB_ENV"
+      - name: Confirm cluster and payer balance
+        run: |
+          solana genesis-hash --url "$SOLANA_RPC"
+          solana-keygen pubkey "$TEST_PAYER"
+          solana balance --url "$SOLANA_RPC" --keypair "$TEST_PAYER"
+      - name: Build, deploy, and verify the Falcon fixture
+        run: |
+          mkdir -p "runs/release/${{ github.run_id }}"
+          cargo build-sbf --manifest-path program/Cargo.toml --sbf-out-dir "runs/release/${{ github.run_id }}/build"
+          solana-keygen new --no-bip39-passphrase --silent -o "runs/release/${{ github.run_id }}/program-keypair.json"
+          export FIXTURE_PROGRAM="$(solana-keygen pubkey "runs/release/${{ github.run_id }}/program-keypair.json")"
+          echo "FIXTURE_PROGRAM=$FIXTURE_PROGRAM" >> "$GITHUB_ENV"
+          solana program deploy --url "$SOLANA_RPC" --keypair "$TEST_PAYER" --program-id "runs/release/${{ github.run_id }}/program-keypair.json" "runs/release/${{ github.run_id }}/build/authshift_fixture.so"
+          node operator/run.mjs "$FIXTURE_PROGRAM" "$TEST_PAYER" "runs/release/${{ github.run_id }}/first-run"
+          FIXTURE_ELF="runs/release/${{ github.run_id }}/build/authshift_fixture.so" node src/cli.mjs verify-chain "runs/release/${{ github.run_id }}/first-run/proof.json"
+      - name: Publish public proof summary
+        if: always()
+        env:
+          PROOF: runs/release/${{ github.run_id }}/first-run/proof.json
+        run: |
+          if [ ! -f "$PROOF" ]; then
+            echo "No public proof file was written"
+            exit 0
+          fi
+          node --input-type=module <<'EOF'
+          import {appendFileSync, readFileSync} from "node:fs";
+          const proof = JSON.parse(readFileSync(process.env.PROOF, "utf8"));
+          const lines = [
+            `program ${proof.program}`,
+            `state ${proof.state}`,
+            `network ${proof.network}`,
+            ...(proof.steps || []).map(step => `${step.name} ${step.status} ${step.signature}`)
+          ];
+          console.log(lines.join("\n"));
+          if (process.env.GITHUB_STEP_SUMMARY) {
+            appendFileSync(process.env.GITHUB_STEP_SUMMARY, ["### Devnet public proof", "", ...lines.map(line => `- ${line}`), ""].join("\n"));
+          }
+          EOF
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: devnet-public-proof-${{ github.run_id }}
+          path: runs/release/${{ github.run_id }}/first-run/proof.json
+          if-no-files-found: ignore

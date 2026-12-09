@@ -1,0 +1,42 @@
+name: AUTHSHIFT checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  application:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: '24.22.3'}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: npm ci && npm run check
+      - run: pip install cryptography==50.0.0 playwright==1.62.0
+      - run: python operator/verify_local.py evidence/local-run.json
+      - run: python -m playwright install --with-deps chromium
+      - run: |
+          npm start > /tmp/authshift.log 2>&1 &
+          for i in $(seq 1 20); do curl -fsS http://127.0.0.1:4173/api/health && break; sleep 1; done
+          python tests/browser.py
+  contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --manifest-path program/Cargo.toml
+  validator:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: '24.22.3'}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: pip install -r operator/requirements.txt
+      - run: |
+          curl -fsSL https://release.anza.xyz/v4.0.0/install -o /tmp/agave-install
+          sh /tmp/agave-install
+          echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+      - run: command -v cargo-build-sbf || cargo install --locked --version 4.1.0 cargo-build-sbf
+      - run: bash operator/validator-smoke.sh
