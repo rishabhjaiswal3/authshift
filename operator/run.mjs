@@ -43,14 +43,16 @@ export async function run(program,payerFile,dir){
     const submitted=await call('sendTransaction',[entry.wire,{encoding:'base64',skipPreflight:!!rejection,preflightCommitment:'confirmed',maxRetries:3}]);
     if(submitted!==t.signature)throw Error('RPC signature mismatch');
     for(let n=0;n<120;n++){
-      const tx=await call('getTransaction',[t.signature,{encoding:'json',commitment:'finalized',maxSupportedTransactionVersion:0}]);
+      let tx;
+      try{tx=await call('getTransaction',[t.signature,{encoding:'json',commitment:'finalized',maxSupportedTransactionVersion:0}]);}
+      catch(err){if(!String(err?.message||'').startsWith('RPC unavailable'))throw err;await wait(5000);continue;}
       if(tx?.meta){
         const err=tx.meta.err;
         entry.status=err?'finalized-error':'finalized';entry.error=err;entry.slot=tx.slot;entry.computeUnits=tx.meta.computeUnitsConsumed??null;await save();
         if(JSON.stringify(err)!==JSON.stringify(rejection))throw Error('Unexpected execution result for '+name);
         return;
       }
-      await wait(1000);
+      await wait(3000);
     }
     throw Error('Finality unavailable. Recover this signature before another run: '+t.signature);
   }

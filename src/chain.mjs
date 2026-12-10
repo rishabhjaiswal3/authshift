@@ -38,12 +38,34 @@ export function pda(seeds,program,bump){
   const hash=createHash('sha256').update(Buffer.concat([...seeds,Buffer.from([bump]),raw(program),Buffer.from('ProgramDerivedAddress')])).digest();
   return onCurve(hash)?null:b58(hash);
 }
+const pause=ms=>new Promise(r=>setTimeout(r,ms));
 export async function rpc(method,params=[],url=process.env.SOLANA_RPC||'https://api.devnet.solana.com'){
-  const res=await fetch(url,{method:'POST',headers:{'content-type':'application/json'},signal:AbortSignal.timeout(8000),
-    body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})});
-  if(!res.ok)throw Error('RPC unavailable ('+res.status+')');
-  const body=await res.json();if(body.error)throw Error('RPC rejected '+method);
-  return body.result;
+  const waits=[2000,4000,8000,15000,30000,30000];
+  let last=Error('RPC unavailable');
+  for(let attempt=0;;attempt++){
+    try{
+      const res=await fetch(url,{method:'POST',headers:{'content-type':'application/json'},signal:AbortSignal.timeout(20000),
+        body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})});
+      if(res.status===429||res.status>=500){
+        const retryAfter=Number(res.headers.get('retry-after'));
+        last=Error('RPC unavailable ('+res.status+')');
+        await res.body?.cancel?.();
+        if(attempt>=waits.length)throw last;
+        await pause(Number.isFinite(retryAfter)&&retryAfter>=0?Math.min(retryAfter*1000,60000):waits[attempt]);
+        continue;
+      }
+      if(!res.ok)throw Error('RPC unavailable ('+res.status+')');
+      const body=await res.json();if(body.error)throw Error('RPC rejected '+method);
+      return body.result;
+    }catch(err){
+      const message=String(err?.message||'');
+      if(message.startsWith('RPC rejected'))throw err;
+      if(message.startsWith('RPC unavailable')&&!/\((429|5\d\d)\)$/.test(message))throw err;
+      last=message.startsWith('RPC')?err:Error('RPC unavailable');
+      if(attempt>=waits.length)throw last;
+      await pause(waits[attempt]);
+    }
+  }
 }
 const opt=(b,at)=>{const tag=b.readUInt32LE(at);if(tag>1)throw Error('Invalid option tag');return tag?b58(b.subarray(at+4,at+36)):null;};
 export async function scan(address, call=rpc, fixtureProgram=process.env.FIXTURE_PROGRAM){
