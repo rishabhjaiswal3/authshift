@@ -3,7 +3,10 @@ use solana_program::{
     account_info::AccountInfo, clock::Clock, entrypoint, entrypoint::ProgramResult, hash::hash,
     program_error::ProgramError, pubkey, pubkey::Pubkey, sysvar::Sysvar,
 };
-use solana_falcon512::{Falcon512PreparedPubkey, Falcon512Pubkey, Falcon512Signature};
+use solana_falcon512::{
+    Falcon512PreparedPubkey, Falcon512Pubkey, Falcon512Signature, FALCON_512_PREPARED_PUBKEY_LEN,
+    FALCON_512_PUBKEY_LEN, FALCON_512_SIGNATURE_LEN,
+};
 
 entrypoint!(process);
 const VECTOR: Pubkey = pubkey!("vectorcLBXJ2TuoKuUygkEi6FWqvBnbHDEDWoYamfjV");
@@ -27,16 +30,40 @@ fn authorized(data: &[u8], account: &AccountInfo) -> ProgramResult {
     if !account.is_signer || data[9..41] != account.key.to_bytes() {return Err(AUTH);}
     Ok(())
 }
+// Separate frame from `process`. Falcon verification borrows the prepared key and
+// signature in place so those values do not sit on this function's stack.
+#[inline(never)]
 fn verify_falcon(program: &Pubkey, state: &Pubkey, data: &[u8], ix: &[u8]) -> ProgramResult {
-    if ix.len()!=683 {return Err(BAD);}
+    if ix.len()!=17+FALCON_512_SIGNATURE_LEN {return Err(BAD);}
     let expiry=number(ix,9)?;
     let now=Clock::get()?.slot;
     if number(ix,1)?!=number(data,81)? || expiry<now || expiry>now.saturating_add(600) {return Err(STALE);}
-    let prepared=Falcon512PreparedPubkey::<false>::try_from_slice(&data[128..]).map_err(|_| BAD_STATE)?;
-    let signature=Falcon512Signature::try_from(&ix[17..]).map_err(|_| BAD_SIG)?;
+    let prepared_bytes: &[u8; FALCON_512_PREPARED_PUBKEY_LEN] = data
+        .get(128..128+FALCON_512_PREPARED_PUBKEY_LEN).ok_or(BAD_STATE)?.try_into().map_err(|_| BAD_STATE)?;
+    // Account data is 8-byte aligned and this offset is a multiple of 8.
+    let prepared=unsafe { Falcon512PreparedPubkey::<false>::from_ref(prepared_bytes) };
+    let signature_bytes: &[u8; FALCON_512_SIGNATURE_LEN] = ix
+        .get(17..17+FALCON_512_SIGNATURE_LEN).ok_or(BAD)?.try_into().map_err(|_| BAD)?;
+    let signature=Falcon512Signature::from_ref(signature_bytes);
     let digest=solana_program::hash::hashv(&[b"AUTHSHIFT/Falcon/v1",program.as_ref(),state.as_ref(),
         &data[41..73],&data[96..128],&data[73..81],&ix[..17]]);
     if !signature.verify_with_prepared(digest.as_ref(),prepared) {return Err(BAD_SIG);}
+    Ok(())
+}
+#[inline(never)]
+fn register(data: &mut [u8], ix: &[u8]) -> ProgramResult {
+    if data[8]!=0 || ix.len()!=1+FALCON_512_PUBKEY_LEN {return Err(AUTH);}
+    data[96..128].copy_from_slice(hash(&ix[1..]).as_ref());
+    write_prepared(&mut data[128..], &ix[1..])?;
+    bump(data,81)
+}
+#[inline(never)]
+fn write_prepared(dest: &mut [u8], wire: &[u8]) -> ProgramResult {
+    let pk=Falcon512Pubkey::<false>::try_from(wire).map_err(|_|BAD)?;
+    let prepared=pk.try_prepare_pubkey().map_err(|_|BAD)?;
+    let bytes=prepared.as_bytes();
+    if dest.len()<bytes.len() {return Err(BAD_STATE);}
+    dest[..bytes.len()].copy_from_slice(bytes);
     Ok(())
 }
 fn vector_signer(a: &AccountInfo) -> ProgramResult {
@@ -63,13 +90,8 @@ pub fn process(program: &Pubkey, accounts: &[AccountInfo], ix: &[u8]) -> Program
     if &d[..8]!=MAGIC {return Err(BAD_STATE);}
     match op {
         1 => { // Register a candidate key; control remains with the classical owner.
-            if d[8]!=0 || ix.len()!=898 {return Err(AUTH);}
             authorized(&d,accounts.get(1).ok_or(AUTH)?)?;
-            let pk=Falcon512Pubkey::<false>::try_from(&ix[1..]).map_err(|_|BAD)?;
-            let prepared=pk.try_prepare_pubkey().map_err(|_|BAD)?;
-            d[96..128].copy_from_slice(hash(&ix[1..]).as_ref());
-            d[128..].copy_from_slice(prepared.as_bytes());
-            bump(&mut d,81)
+            register(&mut d,ix)
         }
         2 => { // Atomic consent by old and proposed authorities. No change to application value.
             if d[8]!=0 || d[96..128].iter().all(|&x|x==0) {return Err(AUTH);}

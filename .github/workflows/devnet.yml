@@ -34,7 +34,10 @@ jobs:
           sh /tmp/agave-install
           echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
       - name: Install cargo-build-sbf
-        run: command -v cargo-build-sbf || cargo install --locked --version 4.1.0 cargo-build-sbf
+        run: |
+          if ! cargo-build-sbf --help 2>/dev/null | grep -q -- '--arch'; then
+            cargo install --locked --version 4.1.0 cargo-build-sbf
+          fi
       - name: Load disposable Devnet payer
         env:
           DEVNET_PAYER_JSON: ${{ secrets.DEVNET_PAYER_JSON }}
@@ -54,11 +57,12 @@ jobs:
       - name: Build, deploy, and verify the Falcon fixture
         run: |
           mkdir -p "runs/release/${{ github.run_id }}"
-          cargo build-sbf --manifest-path program/Cargo.toml --sbf-out-dir "runs/release/${{ github.run_id }}/build"
+          cargo build-sbf --manifest-path program/Cargo.toml --arch v3 --sbf-out-dir "runs/release/${{ github.run_id }}/build"
           solana-keygen new --no-bip39-passphrase --silent -o "runs/release/${{ github.run_id }}/program-keypair.json"
           export FIXTURE_PROGRAM="$(solana-keygen pubkey "runs/release/${{ github.run_id }}/program-keypair.json")"
           echo "FIXTURE_PROGRAM=$FIXTURE_PROGRAM" >> "$GITHUB_ENV"
           solana program deploy --url "$SOLANA_RPC" --keypair "$TEST_PAYER" --program-id "runs/release/${{ github.run_id }}/program-keypair.json" "runs/release/${{ github.run_id }}/build/authshift_fixture.so"
+          node --input-type=module -e 'import {rpc} from "./src/chain.mjs"; const program=process.env.FIXTURE_PROGRAM; const url=process.env.SOLANA_RPC; for (let i=0;i<60;i++){ const info=await rpc("getAccountInfo",[program,{encoding:"base64",commitment:"finalized"}],url); if(info?.value?.executable) process.exit(0); await new Promise(r=>setTimeout(r,2000)); } process.exit(1);'
           node operator/run.mjs "$FIXTURE_PROGRAM" "$TEST_PAYER" "runs/release/${{ github.run_id }}/first-run"
           FIXTURE_ELF="runs/release/${{ github.run_id }}/build/authshift_fixture.so" node src/cli.mjs verify-chain "runs/release/${{ github.run_id }}/first-run/proof.json"
       - name: Publish public proof summary
